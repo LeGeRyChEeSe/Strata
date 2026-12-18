@@ -425,8 +425,8 @@ inline bool parse_nc_config_from_gguf(const NcGgufDir& gguf, NcConfig& cfg, std:
     cfg.has_mtp = false;
 
     const auto* arch = gguf.get_meta("general.architecture");
-    if (!arch || arch->str != "nemochonk") {
-        err = "GGUF general.architecture is not nemochonk (got: " + (arch ? arch->str : "<missing>") + ")";
+    if (!arch || (arch->str != "nemochonk" && arch->str != "mistral5")) {
+        err = "GGUF general.architecture is not nemochonk/mistral5 (got: " + (arch ? arch->str : "<missing>") + ")";
         return false;
     }
 

@@ -534,6 +534,16 @@ public:
     }
     const GgufMetaVal* get_meta(const std::string& key) const {
         auto it = meta_.find(key);
+        if (it != meta_.end()) return &it->second;
+        // Community GGUFs (mrfakename, fakerybakery fork) name the architecture and
+        // its keys "mistral5" where official builds use "nemochonk": accept either prefix.
+        static const std::string nc_pfx = "nemochonk.";
+        static const std::string m5_pfx = "mistral5.";
+        if (key.compare(0, nc_pfx.size(), nc_pfx) == 0) {
+            it = meta_.find(m5_pfx + key.substr(nc_pfx.size()));
+        } else if (key.compare(0, m5_pfx.size(), m5_pfx) == 0) {
+            it = meta_.find(nc_pfx + key.substr(m5_pfx.size()));
+        }
         return it == meta_.end() ? nullptr : &it->second;
     }
     const std::unordered_map<std::string, GgufTensorInfo>& tensors() const { return tensors_; }
