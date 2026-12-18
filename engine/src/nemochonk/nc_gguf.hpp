@@ -5,6 +5,8 @@
 #include "nc_iq_tables.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <climits>
 #include <cmath>
 #include <cstdint>
@@ -12,9 +14,21 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include "strata/platform/posix_io_compat.hpp"
+#ifdef _WIN32
+// posix_io_compat.hpp #undefs IN/OUT (macros from windef.h); restore them so a
+// later <winsock2.h> in this translation unit still compiles.
+#ifndef IN
+#define IN
+#endif
+#ifndef OUT
+#define OUT
+#endif
+#endif
 
 #ifndef _WIN32
 #include <fcntl.h>
@@ -796,6 +810,12 @@ public:
         for (int fd : fds_) {
             if (fd >= 0) ::close(fd);
         }
+#else
+        {
+            std::lock_guard<std::mutex> lk(win_fd_mu_);
+            for (auto& v : win_fd_pool_) for (int fd : v) if (fd >= 0) strata::platform::posix_close(fd);
+            win_fd_pool_.clear();
+        }
 #endif
         fds_.clear();
         shard_paths_.clear();
@@ -892,6 +912,15 @@ public:
         shard_paths_ = std::move(shards);
         shard_sizes_.assign(shard_paths_.size(), 0);
         fds_.assign(shard_paths_.size(), -1);
+#ifdef _WIN32
+        {
+            std::lock_guard<std::mutex> lk(win_fd_mu_);
+            win_fd_pool_.assign(shard_paths_.size(), std::vector<int>());
+        }
+        read_bytes_total_.store(0);
+        read_report_bytes_.store(0);
+        read_report_ns_.store(nc_now_ns());
+#endif
         for (size_t si = 0; si < shard_paths_.size(); ++si) {
             if (!parse_shard((int)si, shard_paths_[si], err)) {
                 close();
@@ -1007,6 +1036,37 @@ private:
     std::vector<int> fds_;
     std::unordered_map<std::string, GgufMetaVal> meta_;
     std::unordered_map<std::string, GgufTensorInfo> tensors_;
+#ifdef _WIN32
+    // Reusable read-only handles per shard: each concurrent reader takes its own fd
+    // (a single synchronous handle would serialize ReadFile calls).
+    static long long nc_now_ns() {
+        return (long long)std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+    int acquire_fd(int shard_idx) const {
+        int fd = -1;
+        {
+            std::lock_guard<std::mutex> lk(win_fd_mu_);
+            if (shard_idx >= 0 && shard_idx < (int)win_fd_pool_.size()) {
+                auto& v = win_fd_pool_[(size_t)shard_idx];
+                if (!v.empty()) { fd = v.back(); v.pop_back(); }
+            }
+        }
+        if (fd < 0) fd = strata::platform::posix_open_ro(shard_paths_[(size_t)shard_idx].c_str());
+        return fd;
+    }
+    void release_fd(int shard_idx, int fd) const {
+        if (fd < 0) return;
+        std::lock_guard<std::mutex> lk(win_fd_mu_);
+        if (shard_idx >= 0 && shard_idx < (int)win_fd_pool_.size())
+            win_fd_pool_[(size_t)shard_idx].push_back(fd);
+    }
+    mutable std::mutex win_fd_mu_;
+    mutable std::vector<std::vector<int>> win_fd_pool_;
+    mutable std::atomic<uint64_t> read_bytes_total_{0};
+    mutable std::atomic<uint64_t> read_report_bytes_{0};
+    mutable std::atomic<long long> read_report_ns_{0};
+#endif
 
     bool read_raw(int shard_idx, uint64_t offset, void* dst, size_t nbytes, std::string& err) const {
         if (shard_idx < 0 || shard_idx >= (int)shard_paths_.size()) {
@@ -1032,11 +1092,30 @@ private:
         }
         return true;
 #else
-        std::ifstream ifs(shard_paths_[(size_t)shard_idx], std::ios::binary);
-        if (!ifs) { err = "open failed: " + shard_paths_[(size_t)shard_idx]; return false; }
-        ifs.seekg((std::streamoff)offset);
-        ifs.read(static_cast<char*>(dst), (std::streamsize)nbytes);
-        if (!ifs) { err = "read failed: " + shard_paths_[(size_t)shard_idx]; return false; }
+        int fd = acquire_fd(shard_idx);
+        if (fd < 0) { err = "open failed: " + shard_paths_[(size_t)shard_idx]; return false; }
+        uint8_t* p = static_cast<uint8_t*>(dst);
+        size_t done = 0;
+        bool ok = true;
+        while (done < nbytes) {
+            size_t want = nbytes - done;
+            if (want > (size_t)8 * 1024 * 1024) want = (size_t)8 * 1024 * 1024;
+            int64_t r = strata::platform::posix_pread(fd, p + done, want, offset + done);
+            if (r <= 0) { ok = false; break; }
+            done += (size_t)r;
+        }
+        release_fd(shard_idx, fd);
+        if (!ok) { err = "pread failed on GGUF shard " + shard_paths_[(size_t)shard_idx]; return false; }
+        uint64_t tot = read_bytes_total_.fetch_add((uint64_t)nbytes) + (uint64_t)nbytes;
+        uint64_t last = read_report_bytes_.load();
+        if (tot >= last + (1ull << 30) && read_report_bytes_.compare_exchange_strong(last, tot)) {
+            long long ns = nc_now_ns(), t0 = read_report_ns_.exchange(ns);
+            double mb = (double)(tot - last) / 1e6;
+            double sec = (double)(ns - t0) / 1e9;
+            std::printf("[nc] GGUF read: %.2f GiB total (%.0f MB/s)\n",
+                        (double)tot / (double)(1ull << 30), sec > 0 ? mb / sec : 0.0);
+            std::fflush(stdout);
+        }
         return true;
 #endif
     }
