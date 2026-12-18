@@ -1846,7 +1846,7 @@ struct NcEngine::Impl {
             cudaSetDevice(g.dev_id);
             if (!skip_host_for_vram) {
                 for (int s = 0; s < m.vram_slots; ++s) {
-                    NC_CUDA_CHECK(cudaMemcpy(m.gpu_slot_base(s, m.eb), m.host_w1_p(s), m.eb.total(), cudaMemcpyHostToDevice));
+                    NC_CUDA_CHECK(cudaMemcpy(m.gpu_slot_base(s, m.eb), m.host_w1_p(exp_order[(size_t)s]), m.eb.total(), cudaMemcpyHostToDevice));
                 }
             } else {
                 constexpr int BATCH = 16;
@@ -1859,7 +1859,7 @@ struct NcEngine::Impl {
                     for (int j = 0; j < cnt; ++j) {
                         bths.emplace_back([&, j]() {
                             std::string lerr;
-                            if (!gguf_read_one_expert(m, s0 + j, cfg, stage.data() + (size_t)j * m.eb.total(), lerr)) {
+                            if (!gguf_read_one_expert(m, exp_order[(size_t)(s0 + j)], cfg, stage.data() + (size_t)j * m.eb.total(), lerr)) {
                                 berrs[(size_t)j] = lerr;
                             }
                         });
@@ -1882,7 +1882,7 @@ struct NcEngine::Impl {
                 bths.reserve((size_t)cnt);
                 for (int j = 0; j < cnt; ++j) {
                     bths.emplace_back([&, j]() {
-                        int e = m.vram_slots + s0 + j;
+                        int e = exp_order[(size_t)(m.vram_slots + s0 + j)];
                         std::string lerr;
                         if (!gguf_read_one_expert(m, e, cfg, stage.data() + (size_t)j * m.eb.total(), lerr)) {
                             berrs[(size_t)j] = lerr;
@@ -3278,6 +3278,10 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             impl_->max_eb_total = std::max(impl_->max_eb_total, m.moe.eb.total());
             m.loaded = true;
             placement_.mtp_loaded = true;
+        }
+        if (opts.load_mtp && cfg_.has_mtp && !impl_->mtp.loaded) {
+            std::printf("[nc] WARNING: metadata says MTP but no applicable head found (no in-file nextn block, no mtp_linear sidecar); MTP disabled.\n");
+            std::fflush(stdout);
         }
 
         size_t fb1 = 0;
