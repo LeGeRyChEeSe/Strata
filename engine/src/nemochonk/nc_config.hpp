@@ -94,6 +94,7 @@ struct NcConfig {
     int mtp_n_layers = 1;
     bool mtp_is_moe = true;
     bool mtp_shortcut_moe = false;
+    int mtp_gguf_block = -1;   // GGUF only: index of the in-file nextn block (blk.<idx>.nextn.*), -1 = none
     int mtp_dsa_topk = 2048;
     int mtp_dsa_n_heads = 4;
     int mtp_dsa_head_dim = 128;
@@ -529,15 +530,24 @@ inline bool parse_nc_config_from_gguf(const NcGgufDir& gguf, NcConfig& cfg, std:
         }
     }
 
+    // Official ggml-org GGUFs carry the MTP head as the LAST block (blk.<block_count-1>.nextn.*, with
+    // eh_proj/enorm/hnorm/shared_head_norm) and NO wide-residual (hc_*) tensors there: it is not a trunk
+    // block.  Keep it out of cfg.blocks and load it through the MTP head instead.
+    int mtp_block = -1;
+    if (n_blocks > 1 && gguf.has("blk." + std::to_string(n_blocks - 1) + ".nextn.eh_proj.weight")) {
+        mtp_block = n_blocks - 1;
+    }
+    const int n_trunk = (mtp_block >= 0) ? n_blocks - 1 : n_blocks;
+
     cfg.blocks.clear();
-    cfg.blocks.reserve((size_t)n_blocks);
+    cfg.blocks.reserve((size_t)n_trunk);
     cfg.num_gdp_layers = 0;
     cfg.num_dsa_layers = 0;
     cfg.num_moe_layers = 0;
     cfg.num_dense_layers = 0;
     cfg.hybrid_layer_pattern.clear();
 
-    for (int b = 0; b < n_blocks; ++b) {
+    for (int b = 0; b < n_trunk; ++b) {
         BlockSpec bs;
         bs.block_idx = b;
         bs.mixer_sublayer = b;
@@ -573,6 +583,18 @@ inline bool parse_nc_config_from_gguf(const NcGgufDir& gguf, NcConfig& cfg, std:
 
     cfg.n_sublayers = (int)cfg.hybrid_layer_pattern.size();
     cfg.has_mtp = gguf.has("mtp.0.attn_norm.weight") || gguf.has("mtp_layers.0.attention_norm.weight");
+    if (mtp_block >= 0) {
+        const std::string bp = "blk." + std::to_string(mtp_block);
+        cfg.has_mtp = true;
+        cfg.mtp_gguf_block = mtp_block;
+        cfg.mtp_n_layers = get_i("nemochonk.nextn_predict_layers", 1);
+        cfg.mtp_is_moe = gguf.has(bp + ".ffn_gate_inp.weight");
+        cfg.mtp_shortcut_moe = gguf.has(bp + ".ffn_pre_exp_norm.weight");
+        cfg.mtp_dsa_topk = cfg.dsa_topk;
+        cfg.mtp_dsa_n_heads = cfg.dsa_n_heads;
+        cfg.mtp_dsa_head_dim = cfg.dsa_head_dim;
+        cfg.mtp_dsa_norm_eps = cfg.dsa_norm_eps;
+    }
     return true;
 }
 
